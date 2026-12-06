@@ -1,0 +1,106 @@
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import com.google.mlkit.vision.segmentation.SegmentationMask
+import java.nio.FloatBuffer
+import kotlin.math.roundToInt
+
+object PortraitHairProcessor {
+
+    /**
+     * ML Kit SegmentationMask ഉപയോഗിച്ച് വ്യക്തിയെ (മുടിയുടെ അരികുകൾ ഉൾപ്പെടെ)
+     * പശ്ചാത്തല ബ്ലർ ഇമേജിലേക്ക് കൃത്യമായി ചേർക്കുന്നു.
+     */
+    fun applyPortraitBlur(
+        originalBitmap: Bitmap,
+        mask: SegmentationMask,
+        blurRadius: Float = 22f
+    ): Bitmap {
+        val width = originalBitmap.width
+        val height = originalBitmap.height
+
+        // 1. പശ്ചാത്തലം ബ്ലർ ചെയ്യുക (വേഗതയ്ക്കായി താഴ്ന്ന സ്കെയിലിൽ ബ്ലർ ചെയ്ത് തിരികെ വലുതാക്കാം)
+        val blurredBg = fastBlurBitmap(originalBitmap, blurRadius)
+
+        // 2. മാസ്ക് (FloatBuffer) ഒറിജിനൽ ഇമേജിന്റെ വലുപ്പത്തിലേക്ക് മാപ്പ് ചെയ്യുക
+        val maskWidth = mask.width
+        val maskHeight = mask.height
+        val buffer: FloatBuffer = mask.buffer
+        buffer.rewind()
+
+        val alphaBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(width * height)
+
+        for (y in 0 until height) {
+            val my = ((y.toFloat() / height) * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+            for (x in 0 until width) {
+                val mx = ((x.toFloat() / width) * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+                val confidence = buffer.get(my * maskWidth + mx) // 0.0f (bg) to 1.0f (person/hair)
+
+                // മുടിയുടെ നേർത്ത ഇഴകൾ കിട്ടാൻ threshold കർശനമാക്കാതെ soft curve നൽകുന്നു
+                val refinedAlpha = smoothHairCurve(confidence)
+                val a = (refinedAlpha * 255f).roundToInt().coerceIn(0, 255)
+                pixels[y * width + x] = Color.argb(a, 255, 255, 255)
+            }
+        }
+        alphaBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+
+        // 3. ഒറിജിനൽ ഇമേജിൽ നിന്ന് വ്യക്തിയെയും മുടിയെയും കട്ട് ചെയ്തെടുക്കുക
+        val foreground = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val fgCanvas = Canvas(foreground)
+        fgCanvas.drawBitmap(originalBitmap, 0f, 0f, null)
+
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        fgCanvas.drawBitmap(alphaBitmap, 0f, 0f, maskPaint)
+
+        // 4. ബ്ലർ ചെയ്ത പശ്ചാത്തലത്തിന് മുകളിൽ വ്യക്തമായ വ്യക്തിയെ ചേർക്കുക
+        val result = blurredBg.copy(Bitmap.Config.ARGB_8888, true)
+        val finalCanvas = Canvas(result)
+        finalCanvas.drawBitmap(foreground, 0f, 0f, null)
+
+        alphaBitmap.recycle()
+        foreground.recycle()
+        if (blurredBg != originalBitmap) blurredBg.recycle()
+
+        return result
+    }
+
+    /**
+     * മുടിയുടെ ഇഴകൾ കട്ടാകാതിരിക്കാൻ മൃദുവായ (smoothstep) ട്രാൻസിഷൻ.
+     * 0.25f മുതൽ 0.85f വരെയുള്ള റേഞ്ചിൽ മുടിയുടെ അരികുകൾ സ്വാഭാവികമായി നിൽക്കും.
+     */
+    private fun smoothHairCurve(confidence: Float): Float {
+        val edge0 = 0.25f
+        val edge1 = 0.85f
+        val t = ((confidence - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun fastBlurBitmap(src: Bitmap, radius: Float): Bitmap {
+        val scale = 0.25f
+        val sw = (src.width * scale).roundToInt().coerceAtLeast(1)
+        val sh = (src.height * scale).roundToInt().coerceAtLeast(1)
+
+        val small = Bitmap.createScaledBitmap(src, sw, sh, true)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        // ചെറിയ സ്കെയിലിൽ ഒന്നിലധികം പാസുകൾ വരയ്ക്കുമ്പോൾ നല്ല bokeh ബ്ലർ ലഭിക്കും
+        val canvas = Canvas(out)
+        val destRect = Rect(0, 0, src.width, src.height)
+        canvas.drawBitmap(small, null, destRect, paint)
+
+        // പശ്ചാത്തലത്തിൽ ചെറിയൊരു സോഫ്റ്റ് ലെയർ കൂടി നൽകുന്നു
+        val softPaint = Paint(paint).apply { alpha = (120 * (radius / 25f).coerceIn(0.3f, 1f)).toInt() }
+        canvas.drawBitmap(small, null, destRect, softPaint)
+
+        small.recycle()
+        return out
+    }
+}
